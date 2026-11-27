@@ -41,6 +41,21 @@ Content-Type: application/json
  "stored": 0, "duplicates": 0, "rejected": 0}
 ```
 
+## 计数口径：入队数不等于落库数
+
+响应里的 `stored` / `duplicates` / `rejected` 以实际落库为准，
+不是入队数。样品的 `submit` 是“入队 + 同步 flush”：先
+`enqueue` 再立即 `flush`，响应计数按 flush 实际落库结果统计，
+所以 `stored` 等于实际入库条数；但入队数只是“收到并放进队列的
+条数”——入队后校验丢弃的条计 `rejected`、去重丢弃的条计
+`duplicates`，都不计 `stored`（测试
+`test_enqueue_count_differs_from_stored`：入队 3 条，实际落库
+只有 1 条）。生产上接口只做校验与入队、worker 落库，响应计数
+口径不变，仍按 worker 实际落库结果统计，绝不能把入队数当
+`stored` 报；worker 落库失败进死信的条同样不计 `stored`；队列
+深度是另外的监控指标，不进响应计数。交付接线见
+`docs/PRODUCTION_DESIGN.md` 第 5 节。
+
 ## 12 种事件
 
 | 事件 | 触发时机 |
@@ -94,9 +109,10 @@ bash setup.sh
 
 ## 证据
 
-- `evidence/pytest-20261128.log`：pytest 原始日志（返工后 41 passed）。
-- `evidence/mutation-check-20261128.log`：变异自证原始日志（返工后 5/5）。
-- 旧日志 `evidence/pytest-20261127.log` 与
+- `evidence/pytest-20261128-round2.log`：pytest 原始日志（第二轮返工后 48 passed）。
+- `evidence/mutation-check-20261128-round2.log`：变异自证原始日志（第二轮返工后 6/6）。
+- 旧日志 `evidence/pytest-20261128.log` 与
+  `evidence/mutation-check-20261128.log` 保留，供对照第一轮返工后 41 passed / 5/5；`evidence/pytest-20261127.log` 与
   `evidence/mutation-check-20261127.log` 保留，供对照返工前 31 passed / 3/3。
-- MANIFEST 不含自测输出日志 `evidence/selftest-setup-sh-20261128.log`：
+- MANIFEST 不含自测输出日志 `evidence/selftest-setup-sh-20261128-round2.log`：
   该文件是自测的输出文件，写入即改变自身哈希，无法列入清单自证。

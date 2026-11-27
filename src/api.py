@@ -10,6 +10,14 @@
 - 非字典输入同样只计入 rejected，不中断整批。
 - 同一 event_id 在同批内出现两次，第二条按去重丢弃。
 - 响应体含 stored / duplicates / rejected 三项计数，可逐项核对。
+- 计数口径（M11）：stored / duplicates / rejected 以实际落库为准，
+  不是入队数。样品的 submit 是“入队 + 同步 flush”，flush 后才
+  统计计数，所以响应里的 stored 等于实际入库条数；入队数只是
+  “收到并放进队列的条数”，入队后校验丢弃、去重丢弃、落库失败
+  的条都不计 stored。生产上接口只做校验与入队、worker 落库，
+  响应计数同样按 worker 实际落库结果统计（见
+  docs/PRODUCTION_DESIGN.md 第 5 节），绝不能把入队数当 stored 报；
+  队列深度是另外的监控指标，不进响应计数。
 
 P95 小于 100ms 是生产部署指标（FastAPI + PostgreSQL + 异步队列实测），
 本样品不伪造耗时数字，只保证接口逻辑与状态码语义一致。
@@ -29,8 +37,30 @@ class EventQueue:
         self.store = store
         self._pending: list[dict] = []
 
+    def enqueue(self, events: list[dict]) -> int:
+        """只入队、不落库，返回入队条数。
+
+        入队数不等于落库数：入队后 flush 校验会丢弃非法条（计
+        rejected），去重会丢弃重复条（计 duplicates），只有剩下的
+        才计 stored；生产上 worker 落库失败进死信的条同样不计
+        stored。调用方不得把这里的返回值当 stored 用。
+        """
+        self._pending.extend(events)
+        return len(events)
+
+    def pending_count(self) -> int:
+        """当前待落库（已入队、未 flush）的条数。"""
+        return len(self._pending)
+
     def submit(self, events: list[dict], now: datetime | None = None) -> tuple[int, dict]:
-        """上报一批事件；返回 (HTTP 状态码, 响应体)。"""
+        """上报一批事件；返回 (HTTP 状态码, 响应体)。
+
+        样品是“入队 + 同步 flush”：先 enqueue 再立即 flush，响应
+        里的 stored / duplicates / rejected 按 flush 实际落库结果
+        统计，不是入队数。生产形态见 docs/PRODUCTION_DESIGN.md
+        第 5 节：接口只做校验与入队、worker 落库，响应计数口径不变，
+        仍按 worker 实际落库结果统计。
+        """
         now = now or datetime.now(timezone.utc)
         if not isinstance(events, list):
             return 422, {
@@ -50,10 +80,11 @@ class EventQueue:
                 "duplicates": 0,
                 "rejected": 0,
             }
-        self._pending.extend(events)
+        self.enqueue(events)
         return self.flush(now)
 
     def flush(self, now: datetime) -> tuple[int, dict]:
+        """把待落库事件逐条校验并入库；返回实际落库计数。"""
         stored = duplicates = rejected = 0
         for event in self._pending:
             try:

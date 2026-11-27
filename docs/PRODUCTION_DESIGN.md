@@ -124,6 +124,19 @@ COMMIT;
   重新投递；重复投递由 `event_dedup` 去重兜底，不会重复入库。
 - 重试与死信：落库失败重试 3 次（指数退避），3 次仍失败进死信
   队列并告警，人工处理后可重放；死信重放同样走去重表，不重复入库。
+- 计数口径（M11）：响应里的 stored / duplicates / rejected 以
+  worker 实际落库结果为准，不是入队数。入队数只是“接口收到并
+  放进 Redis Streams 的条数”；入队后 worker 校验丢弃的条计
+  rejected、去重丢弃的条计 duplicates、落库失败进死信的条不计
+  stored，只有真正写进分区表的条才计 stored。接口绝不能把入队
+  数当 stored 返回——两者之差就是 rejected + duplicates +
+  死信条数 + 仍在队列里未消费的条数。样品对照：`EventQueue`
+  的 `enqueue` 只入队、`flush` 才落库并统计计数，测试
+  `test_enqueue_count_differs_from_stored`（入队 3 条、落库 1 条）
+  与 `test_submit_counts_are_actual_stored_not_enqueued` 证明
+  样品响应计数同样以实际落库为准；生产接线时响应计数口径不变，
+  仍按 worker 落库结果统计。队列深度是另外的监控指标（积压告
+  警看它），不进响应计数。
 - P95 小于 100ms 的统计口径只统计接口返回耗时（含校验与入队，
   不含 worker 落库耗时）；部署后用真实压测核对，样品不伪造耗时数字。
 - 样品对照：`EventQueue` 的 `_pending` 列表 + 同步 `flush` 只是
@@ -139,4 +152,5 @@ COMMIT;
 | client_ts 超 7 天丢弃 | `validate_event` | 接口层同样校验 |
 | 按月分区 | 表名规则 + 月计数 | 真实 RANGE 分区表 + Alembic 迁移 |
 | 异步队列写入 | 同步 flush 模拟 | Redis Streams + worker + 死信 |
+| 响应计数口径 | flush 后按实际落库计（入队 3 条、落库 1 条） | worker 落库后按实际落库计，入队数不等于落库数 |
 | 埋点字典 | `docs/EVENT_DICTIONARY.md` | 同一份字典，随接口联调确认 |

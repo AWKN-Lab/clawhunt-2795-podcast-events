@@ -379,6 +379,129 @@ def test_nan_and_inf_position_rejected():
         assert ok is False and reason == "position_sec invalid", bad
 
 
+# ---- M11 反例：event_type 非字符串不得抛异常 ----
+
+def test_event_type_non_string_rejected():
+    """event_type 为列表/字典时 `in EVENT_TYPES` 会抛 TypeError
+    （不可哈希值）；必须先判字符串类型，判无效且不抛异常。"""
+    for bad in (["heartbeat"], {"type": "heartbeat"}, 123, 3.5, True, None):
+        ev = _event("evt-0001", "heartbeat", position_sec=90, played_delta_sec=30)
+        ev["event_type"] = bad
+        ok, reason = validate_event(ev, NOW)
+        assert ok is False and reason == "unknown event_type", bad
+
+
+def test_event_type_non_string_does_not_break_batch():
+    store = EventStore()
+    good = _event("evt-0001")
+    bad_list = _event("evt-0002")
+    bad_list["event_type"] = ["episode_view"]
+    bad_dict = _event("evt-0003")
+    bad_dict["event_type"] = {"type": "episode_view"}
+    bad_num = _event("evt-0004")
+    bad_num["event_type"] = 123
+    status, body = submit_events([bad_list, good, bad_dict, bad_num], store, NOW)
+    assert status == 200
+    assert body["stored"] == 1 and body["rejected"] == 3
+    assert store.count() == 1
+
+
+# ---- M11 反例：公共字段缺失或类型非法判无效 ----
+
+def test_common_fields_missing_rejected():
+    """公共字段逐个缺失都判无效；user_id 与 anon_id 都缺才判无效。"""
+    cases = [
+        ("event_id", "event_id missing"),
+        ("session_id", "session_id/episode_id missing"),
+        ("episode_id", "session_id/episode_id missing"),
+        ("client_ts", "client_ts invalid"),
+        ("page", "page invalid"),
+        ("source", "source invalid"),
+    ]
+    for field, reason in cases:
+        ev = _event()
+        del ev[field]
+        ok, got = validate_event(ev, NOW)
+        assert ok is False and got == reason, (field, got)
+    ev = _event()
+    del ev["user_id"]
+    ok, got = validate_event(ev, NOW)
+    assert ok is False and got == "user_id/anon_id missing"
+
+
+def test_common_fields_wrong_type_rejected():
+    """公共字段类型非法判无效：数字、列表、字典、空字符串都不算有效值。"""
+    cases = [
+        ("event_id", 123, "event_id missing"),
+        ("event_id", ["evt-0001"], "event_id missing"),
+        ("event_id", "   ", "event_id missing"),
+        ("session_id", 123, "session_id/episode_id missing"),
+        ("session_id", ["sess-001"], "session_id/episode_id missing"),
+        ("episode_id", {"id": "ep-1001"}, "session_id/episode_id missing"),
+        ("client_ts", 20261127, "client_ts invalid"),
+        ("client_ts", ["2026-11-27T10:00:00Z"], "client_ts invalid"),
+        ("page", 123, "page invalid"),
+        ("page", "", "page invalid"),
+        ("source", 123, "source invalid"),
+        ("source", ["list"], "source invalid"),
+        ("user_id", 123, "user_id/anon_id missing"),
+    ]
+    for field, bad, reason in cases:
+        ev = _event()
+        ev[field] = bad
+        ok, got = validate_event(ev, NOW)
+        assert ok is False and got == reason, (field, bad, got)
+
+
+# ---- M11 反例：played_delta_sec 非法类型判无效 ----
+
+def test_played_delta_sec_illegal_types_rejected():
+    """played_delta_sec 为字符串、布尔值、NaN/inf、None、列表、
+    字典时判无效；布尔值与 NaN 须经 _is_finite_number 拦截，
+    字符串须经类型检查拦截，不得走到截断逻辑。"""
+    import math
+
+    for bad in ("30", True, False, math.nan, math.inf, -math.inf, None, [30], {"sec": 30}):
+        ev = _event("evt-0001", "heartbeat", position_sec=90, played_delta_sec=bad)
+        ok, reason = validate_event(ev, NOW)
+        assert ok is False and reason == "played_delta_sec invalid", bad
+
+
+# ---- M11：异步入队数不等于实际落库数 ----
+
+def test_enqueue_count_differs_from_stored():
+    """入队 3 条（1 条正常、1 条重复、1 条非法），实际落库只有 1 条：
+    入队数 3 不等于 stored 1；flush 后待落库队列清空。"""
+    store = EventStore()
+    queue = EventQueue(store)
+    good = _event("evt-0001")
+    dup = _event("evt-0001")
+    bad = _event("evt-0002", event_type="not_a_real_event")
+    enqueued = queue.enqueue([good, dup, bad])
+    assert enqueued == 3
+    assert queue.pending_count() == 3
+    assert store.count() == 0
+    status, body = queue.flush(NOW)
+    assert status == 200
+    assert body["stored"] == 1 and body["duplicates"] == 1 and body["rejected"] == 1
+    assert queue.pending_count() == 0
+    assert store.count() == 1
+
+
+def test_submit_counts_are_actual_stored_not_enqueued():
+    """submit 的响应计数以实际落库为准：上报 3 条，stored 是 1
+    不是入队数 3；duplicates 与 rejected 各 1，库内计数为 1。"""
+    store = EventStore()
+    good = _event("evt-0001")
+    dup = _event("evt-0001")
+    bad = _event("evt-0002", event_type="not_a_real_event")
+    status, body = submit_events([good, dup, bad], store, NOW)
+    assert status == 200
+    assert body["stored"] == 1
+    assert body["duplicates"] == 1 and body["rejected"] == 1
+    assert store.count() == 1
+
+
 # ---- M5：跨分区去重（样品内存字典全局去重；生产设计见文档） ----
 
 def test_duplicate_across_partitions_still_one_row():

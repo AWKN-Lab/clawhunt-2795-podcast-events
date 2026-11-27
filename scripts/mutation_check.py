@@ -3,12 +3,14 @@
 """变异自证：证明测试真能抓住回归，不是恒绿。
 
 A 相：原样跑 pytest 全过。
-B 相：依次注入 5 个变异（每次只改一处，跑完立即恢复并核对 SHA256）：
+B 相：依次注入 6 个变异（每次只改一处，跑完立即恢复并核对 SHA256）：
   M1 关掉 event_id 去重，预期 test_duplicate_event_id_stored_once 失败；
   M2 关掉 played_delta_sec 截断，预期 test_heartbeat_delta_120_truncated_to_35 失败；
   M3 批量上限从 50 放到 100，预期 test_batch_51_returns_422 失败；
   M4 关掉专属字段校验，预期 test_validate_all_extra_fields_required 失败；
   M5 关掉布尔守卫，预期 test_bool_played_delta_rejected 失败。
+  M6 关掉 event_type 字符串守卫，预期 test_event_type_non_string_rejected
+     失败（列表/字典 event_type 抛 TypeError）。
 任一相不符合预期即 exit 1；全部符合打印 MUTATION CHECK: PASS。
 用法：python3 scripts/mutation_check.py [pytest解释器]
 """
@@ -59,6 +61,13 @@ MUTANTS = [
         "    if isinstance(value, bool):",
         "    if False:  # MUTATED: bool guard disabled",
         ["tests/test_events.py::test_bool_played_delta_rejected"],
+    ),
+    (
+        "M6-disable-event-type-str-guard",
+        TARGET,
+        "    if not isinstance(event_type, str) or event_type not in EVENT_TYPES:",
+        "    if event_type not in EVENT_TYPES:  # MUTATED: event_type str guard disabled",
+        ["tests/test_events.py::test_event_type_non_string_rejected"],
     ),
 ]
 
@@ -111,7 +120,7 @@ def main() -> int:
         print("MUTATION CHECK: FAIL (C phase did not pass or file changed)")
         return 1
 
-    print(f"MUTATION CHECK: PASS (mutants caught {caught}/5)")
+    print(f"MUTATION CHECK: PASS (mutants caught {caught}/6)")
     return 0
 
 

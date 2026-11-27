@@ -13,7 +13,10 @@ listening_events）+ 异步队列的内存等价模型。诚实说明样品边�
 - 时效：丢弃 client_ts 与服务器时间相差超过 7 天的事件。
 - 完成判定：进度达到时长 90% 即 complete。
 - 校验：全部 12 种事件的专属字段逐项校验；非字典输入判无效
-  不中断整批；布尔值与 NaN/inf 判无效。
+  不中断整批；布尔值与 NaN/inf 判无效；event_type 非字符串
+  （列表、字典、数字、布尔值等）判无效且不抛异常；公共字段
+  缺失或类型非法（event_id、session_id、episode_id、client_ts、
+  page、source、user_id/anon_id）判无效。
 
 只用虚构测试数据，不含任何真实个人信息、企业信息与客户名称。
 """
@@ -160,22 +163,31 @@ def truncate_delta(played_delta_sec: float) -> float:
 def validate_event(event, now: datetime) -> tuple[bool, str]:
     """校验单条事件；返回 (是否有效, 原因)。
 
-    非字典输入直接判无效，不抛异常、不中断整批；全部 12 种事件的
+    非字典输入直接判无效，不抛异常、不中断整批；event_type 必须
+    是字符串才进字典查表——列表、字典等不可哈希值直接判无效，
+    不抛 TypeError；公共字段缺失或类型非法判无效；全部 12 种事件的
     专属字段逐项校验，布尔值与 NaN/inf 一律判无效。
     """
     if not isinstance(event, dict):
         return False, "event not a dict"
     event_id = event.get("event_id")
-    if not isinstance(event_id, str) or not event_id:
+    if not _is_nonempty_str(event_id):
         return False, "event_id missing"
     event_type = event.get("event_type")
-    if event_type not in EVENT_TYPES:
+    if not isinstance(event_type, str) or event_type not in EVENT_TYPES:
         return False, "unknown event_type"
-    if not event.get("session_id") or not event.get("episode_id"):
+    if not _is_nonempty_str(event.get("session_id")) or not _is_nonempty_str(
+        event.get("episode_id")
+    ):
         return False, "session_id/episode_id missing"
-    if not event.get("user_id") and not event.get("anon_id"):
+    if not _is_nonempty_str(event.get("user_id")) and not _is_nonempty_str(
+        event.get("anon_id")
+    ):
         return False, "user_id/anon_id missing"
-    if event.get("source") not in SOURCE_VALUES:
+    if not _is_nonempty_str(event.get("page")):
+        return False, "page invalid"
+    source = event.get("source")
+    if not isinstance(source, str) or source not in SOURCE_VALUES:
         return False, "source invalid"
     client_ts = event.get("client_ts")
     if not isinstance(client_ts, str) or not _TS_RE.match(client_ts):

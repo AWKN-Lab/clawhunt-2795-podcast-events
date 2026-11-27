@@ -1,0 +1,9 @@
+A-phase: 48 passed in 0.05s
+M1-disable-dedup: returncode=1 restored_sha_ok=True
+M2-disable-truncation: returncode=1 restored_sha_ok=True
+M3-raise-batch-limit: returncode=1 restored_sha_ok=True
+M4-disable-extra-validation: returncode=1 restored_sha_ok=True
+M5-disable-bool-guard: returncode=1 restored_sha_ok=True
+M6-disable-event-type-str-guard: returncode=1 restored_sha_ok=True
+C-phase: 48 passed in 0.07s
+MUTATION CHECK: PASS (mutants caught 6/6)
