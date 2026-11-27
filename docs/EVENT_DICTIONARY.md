@@ -6,7 +6,9 @@ anon_id（访客在本地随机生成，不使用 openid）、session_id、episo
 client_ts、page、source（list / share / subscribe / related / external）。
 上报接口 POST /api/mini/podcast/events，每批最多 50 条；服务端按 event_id
 去重，丢弃 client_ts 与服务器时间相差超过 7 天的事件，played_delta_sec
-截断到 35 秒，存入按月分区的 listening_events 表。
+截断到 35 秒，存入按月分区的 listening_events 表。样品只有内存字典与
+同步 flush，没有真实分区表、迁移及异步队列；跨分区去重不能只靠 event_id
+唯一索引，须走全局去重表，设计见 docs/PRODUCTION_DESIGN.md。
 
 ## episode_view
 

@@ -1,19 +1,26 @@
 """收听埋点事件核心逻辑（ClawHunt #2795 / S6-POD-039 样品）。
 
 纯标准库实现，对应生产形态 FastAPI + PostgreSQL 16（按月分区表
-listening_events）+ Redis/异步队列的内存等价模型：
+listening_events）+ 异步队列的内存等价模型。诚实说明样品边界：
+样品只有内存字典与同步 flush，没有真实分区表、迁移及异步队列，
+三者是交付时要接的真实实现，设计见 docs/PRODUCTION_DESIGN.md。
+样品内的去重是内存字典全局去重；生产跨分区去重不能只靠 event_id
+唯一索引，须走全局去重表，设计同样见 docs/PRODUCTION_DESIGN.md。
 
 - 去重：event_id 全局唯一，同一 event_id 上报两次只入库一条。
 - 清洗：heartbeat 的 played_delta_sec 截断到 35 秒。
 - 批量上限：每批最多 50 条，超限整批拒绝（422）。
 - 时效：丢弃 client_ts 与服务器时间相差超过 7 天的事件。
 - 完成判定：进度达到时长 90% 即 complete。
+- 校验：全部 12 种事件的专属字段逐项校验；非字典输入判无效
+  不中断整批；布尔值与 NaN/inf 判无效。
 
 只用虚构测试数据，不含任何真实个人信息、企业信息与客户名称。
 """
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -72,6 +79,59 @@ SOURCE_VALUES = ("list", "share", "subscribe", "related", "external")
 _TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|[+-]\d{2}:\d{2})?$")
 
 
+def _is_finite_number(value) -> bool:
+    """有限数值：int/float 接受；布尔值不算数值，NaN 与 inf 不算有效值。"""
+    if isinstance(value, bool):
+        return False
+    if not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value)
+
+
+def _is_nonempty_str(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+# 专属字段校验规则：事件类型 -> [(字段名, 种类)]，覆盖全部 12 种事件。
+# 种类 "number"：有限数值且 >= 0；"pos_number"：有限数值且 > 0；
+# 种类 "id"：非空字符串；"url"：http(s) 开头的非空字符串。
+_EXTRA_SPEC = {
+    "episode_view": [],
+    "play_start": [("position_sec", "number")],
+    "heartbeat": [("position_sec", "number"), ("played_delta_sec", "number")],
+    "pause": [("position_sec", "number")],
+    "seek": [("from_sec", "number"), ("to_sec", "number")],
+    "complete": [("position_sec", "number"), ("duration_sec", "pos_number")],
+    "chapter_click": [("chapter_id", "id"), ("position_sec", "number")],
+    "related_exposure": [("related_episode_id", "id")],
+    "related_click": [("related_episode_id", "id")],
+    "intro_request_click": [("target_episode_id", "id")],
+    "outbound_click": [("target_url", "url")],
+    "subscribe_click": [("channel", "id")],
+}
+
+
+def _validate_extra_fields(event: dict, event_type: str) -> tuple[bool, str]:
+    """校验指定事件类型的全部专属字段；缺字段或类型非法都判无效。"""
+    for field, kind in _EXTRA_SPEC[event_type]:
+        value = event.get(field)
+        if kind == "number":
+            if not _is_finite_number(value) or value < 0:
+                return False, "%s invalid" % field
+        elif kind == "pos_number":
+            if not _is_finite_number(value) or value <= 0:
+                return False, "%s invalid" % field
+        elif kind == "id":
+            if not _is_nonempty_str(value):
+                return False, "%s invalid" % field
+        elif kind == "url":
+            if not _is_nonempty_str(value) or not (
+                value.startswith("http://") or value.startswith("https://")
+            ):
+                return False, "%s invalid" % field
+    return True, "ok"
+
+
 def parse_ts(value: str) -> datetime:
     """解析 ISO 8601 时间戳；无时区时按 UTC 计。"""
     dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -97,8 +157,14 @@ def truncate_delta(played_delta_sec: float) -> float:
     return min(played_delta_sec, MAX_DELTA_SEC)
 
 
-def validate_event(event: dict, now: datetime) -> tuple[bool, str]:
-    """校验单条事件；返回 (是否有效, 原因)。"""
+def validate_event(event, now: datetime) -> tuple[bool, str]:
+    """校验单条事件；返回 (是否有效, 原因)。
+
+    非字典输入直接判无效，不抛异常、不中断整批；全部 12 种事件的
+    专属字段逐项校验，布尔值与 NaN/inf 一律判无效。
+    """
+    if not isinstance(event, dict):
+        return False, "event not a dict"
     event_id = event.get("event_id")
     if not isinstance(event_id, str) or not event_id:
         return False, "event_id missing"
@@ -120,18 +186,19 @@ def validate_event(event: dict, now: datetime) -> tuple[bool, str]:
         return False, "client_ts invalid"
     if abs(now - client_dt) > MAX_SKEW:
         return False, "client_ts skew over 7 days"
-    if event_type == "heartbeat":
-        delta = event.get("played_delta_sec")
-        if not isinstance(delta, (int, float)) or delta < 0:
-            return False, "played_delta_sec invalid"
-    if event_type == "seek":
-        if event.get("from_sec") is None or event.get("to_sec") is None:
-            return False, "seek from_sec/to_sec missing"
+    ok, reason = _validate_extra_fields(event, event_type)
+    if not ok:
+        return False, reason
     return True, "ok"
 
 
 class EventStore:
-    """内存事件库：event_id 去重 + 按月分区计数，等价于分区表写入。"""
+    """内存事件库：event_id 全局去重 + 按月分区计数。
+
+    注意：这是内存字典，不是真实分区表。同一 event_id 在不同月份
+    分区仍只入库一条（全局字典去重）；生产环境跨分区去重须走全局
+    去重表，见 docs/PRODUCTION_DESIGN.md。
+    """
 
     def __init__(self) -> None:
         self._records: dict[str, dict] = {}

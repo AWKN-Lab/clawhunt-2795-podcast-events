@@ -246,7 +246,7 @@ def test_invalid_source_rejected():
 def test_seek_missing_to_sec_rejected():
     ev = _event("evt-0001", "seek", from_sec=120)
     ok, reason = validate_event(ev, NOW)
-    assert ok is False and reason == "seek from_sec/to_sec missing"
+    assert ok is False and reason == "to_sec invalid"
 
 
 def test_rejected_event_does_not_block_batch():
@@ -281,3 +281,115 @@ def test_is_complete_at_90_percent():
     assert is_complete(539, 600) is False
     assert is_complete(600, 600) is True
     assert is_complete(10, 0) is False
+
+
+# ---- M6 反例：事件校验覆盖全部专属字段 ----
+
+def test_validate_all_extra_fields_required():
+    """12 种事件逐种核对：缺任一专属字段判无效，字段齐全判有效。"""
+    from src.events import _EXTRA_SPEC
+
+    for event_type, spec in _EXTRA_SPEC.items():
+        valid = dict(EVENT_DICTIONARY[event_type]["example"])
+        ok, _ = validate_event(valid, NOW)
+        assert ok is True, event_type
+        for field, _kind in spec:
+            broken = dict(valid)
+            del broken[field]
+            ok, reason = validate_event(broken, NOW)
+            assert ok is False, (event_type, field)
+            assert reason == "%s invalid" % field, (event_type, field)
+
+
+def test_extra_field_wrong_type_rejected():
+    """专属字段类型非法同样判无效：错类型、空字符串、非法取值。"""
+    cases = [
+        (_event("evt-0001", "chapter_click", chapter_id=123, position_sec=180), "chapter_id invalid"),
+        (_event("evt-0001", "related_click", related_episode_id=""), "related_episode_id invalid"),
+        (_event("evt-0001", "intro_request_click", target_episode_id=None), "target_episode_id invalid"),
+        (_event("evt-0001", "outbound_click", target_url="ftp://example.invalid/x"), "target_url invalid"),
+        (_event("evt-0001", "outbound_click", target_url=123), "target_url invalid"),
+        (_event("evt-0001", "subscribe_click", channel=123), "channel invalid"),
+        (_event("evt-0001", "complete", position_sec=540, duration_sec=0), "duration_sec invalid"),
+        (_event("evt-0001", "seek", from_sec=120, to_sec="300"), "to_sec invalid"),
+        (_event("evt-0001", "heartbeat", position_sec=90, played_delta_sec=-1), "played_delta_sec invalid"),
+        (_event("evt-0001", "play_start", position_sec="90"), "position_sec invalid"),
+    ]
+    for ev, reason in cases:
+        ok, got = validate_event(ev, NOW)
+        assert ok is False and got == reason, (ev["event_type"], reason, got)
+
+
+# ---- M6 反例：非字典输入不得中断整批 ----
+
+def test_non_dict_input_rejected_by_validate():
+    for bad in ("not-a-dict", None, 42, 3.5, ["evt-0001"], True):
+        ok, reason = validate_event(bad, NOW)
+        assert ok is False and reason == "event not a dict", bad
+
+
+def test_non_dict_input_does_not_break_batch():
+    store = EventStore()
+    good = _event("evt-0001")
+    status, body = submit_events(["not-a-dict", None, 42, good, {"bad": "shape"}], store, NOW)
+    assert status == 200
+    assert body["stored"] == 1
+    assert body["rejected"] == 4
+    assert store.count() == 1
+
+
+def test_non_list_batch_returns_422():
+    store = EventStore()
+    status, body = submit_events(None, store, NOW)
+    assert status == 422
+    assert body["message"] == "BATCH_INVALID"
+    assert store.count() == 0
+
+
+# ---- M6 反例：布尔值与 NaN 不得通过心跳校验 ----
+
+def test_bool_played_delta_rejected():
+    # Python 里 True 是 int 的子类，isinstance(True, int) 为真，必须显式拦截。
+    ev = _event("evt-0001", "heartbeat", position_sec=90, played_delta_sec=True)
+    ok, reason = validate_event(ev, NOW)
+    assert ok is False and reason == "played_delta_sec invalid"
+
+
+def test_bool_position_sec_rejected():
+    ev = _event("evt-0001", "play_start", position_sec=False)
+    ok, reason = validate_event(ev, NOW)
+    assert ok is False and reason == "position_sec invalid"
+
+
+def test_nan_played_delta_rejected():
+    # NaN 与任何数比较都为 False，旧的 `delta < 0` 判断会放行 NaN。
+    import math
+
+    ev = _event("evt-0001", "heartbeat", position_sec=90, played_delta_sec=math.nan)
+    ok, reason = validate_event(ev, NOW)
+    assert ok is False and reason == "played_delta_sec invalid"
+
+
+def test_nan_and_inf_position_rejected():
+    import math
+
+    for bad in (math.nan, math.inf, -math.inf):
+        ev = _event("evt-0001", "pause", position_sec=bad)
+        ok, reason = validate_event(ev, NOW)
+        assert ok is False and reason == "position_sec invalid", bad
+
+
+# ---- M5：跨分区去重（样品内存字典全局去重；生产设计见文档） ----
+
+def test_duplicate_across_partitions_still_one_row():
+    """同一 event_id 先后落在 11 月与 12 月分区，仍只入库一条。"""
+    store = EventStore()
+    nov = datetime(2026, 11, 27, tzinfo=timezone.utc)
+    dec = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    stored1, s1 = store.insert(_event("evt-0001"), nov)
+    stored2, s2 = store.insert(_event("evt-0001"), dec)
+    assert s1 == "stored" and stored1 is not None
+    assert s2 == "duplicate" and stored2 is None
+    assert store.count() == 1
+    assert store.partition_counts() == {"listening_events_2026-11": 1}
+    assert store.get("evt-0001")["_partition"] == "listening_events_2026-11"

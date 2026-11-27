@@ -7,6 +7,9 @@ ClawHunt #2795 样品仓（任务编码 S6-POD-039）：会员空间平台 · �
 服务端按 `event_id` 去重，丢弃 `client_ts` 与服务器时间相差超过 7 天的
 事件，`played_delta_sec` 截断到 35 秒，存入按月分区的 `listening_events`
 表；写入走异步队列，接口 P95 小于 100ms（生产部署指标）。
+诚实说明：样品只有内存字典与同步 flush，没有真实分区表、迁移及
+异步队列，三者是交付时要接的真实实现，设计见
+`docs/PRODUCTION_DESIGN.md`。
 另交 Markdown 埋点字典 `docs/EVENT_DICTIONARY.md`，覆盖全部 12 种事件，
 每种都有触发时机、字段说明与示例 JSON，供小程序各组件对照实现。
 
@@ -78,15 +81,22 @@ bash setup.sh
 
 ## 生产接线
 
-- 本样品是纯标准库内存等价实现，未接真实 FastAPI、PostgreSQL、Redis。
-- 生产接线：FastAPI 路由 `POST /api/mini/podcast/events` 调 `EventQueue.submit`；
-  队列 worker 调 `EventStore.insert` 落库到按月分区的 `listening_events` 表；
-  `event_id` 列建唯一索引，去重在数据库层再兜底一次。
+- 本样品是纯标准库内存等价实现，未接真实 FastAPI、PostgreSQL、Redis；
+  只有内存字典与同步 flush，没有真实分区表、迁移及异步队列。
+- 生产接线（设计见 `docs/PRODUCTION_DESIGN.md`）：FastAPI 路由
+  `POST /api/mini/podcast/events` 调 `EventQueue.submit`；接口只做
+  校验与入队，worker 按“全局去重表先插、再插当月分区”的同一事务
+  落库。注意：分区表上 event_id 单列唯一索引建不出来、也做不了
+  全局去重，跨分区去重必须走不分区的全局去重表 `event_dedup`
+ （`event_id` 主键，`ON CONFLICT DO NOTHING`），分区上的复合主键
+  只是最后一道兜底，不作为去重依据。
 - P95 小于 100ms 靠异步队列写入保证，部署后用真实压测核对，不在本样品伪造耗时数字。
 
 ## 证据
 
-- `evidence/pytest-20261127.log`：pytest 原始日志。
-- `evidence/mutation-check-20261127.log`：变异自证原始日志。
-- MANIFEST 不含自测输出日志 `evidence/selftest-setup-sh-20261127.log`：
+- `evidence/pytest-20261128.log`：pytest 原始日志（返工后 41 passed）。
+- `evidence/mutation-check-20261128.log`：变异自证原始日志（返工后 5/5）。
+- 旧日志 `evidence/pytest-20261127.log` 与
+  `evidence/mutation-check-20261127.log` 保留，供对照返工前 31 passed / 3/3。
+- MANIFEST 不含自测输出日志 `evidence/selftest-setup-sh-20261128.log`：
   该文件是自测的输出文件，写入即改变自身哈希，无法列入清单自证。
