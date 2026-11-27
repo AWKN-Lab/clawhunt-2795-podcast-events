@@ -11,7 +11,7 @@
 - 同一 event_id 在同批内出现两次，第二条按去重丢弃。
 - 响应体含 stored / duplicates / rejected 三项计数，可逐项核对。
 - 计数口径（M11）：stored / duplicates / rejected 以实际落库为准，
-  不是入队数。样品的 submit 是“入队 + 同步 flush”，flush 后才
+  不是入队数。样品的 submit 是“入队 + 指定批次 flush”，flush 后才
   统计计数，所以响应里的 stored 等于实际入库条数；入队数只是
   “收到并放进队列的条数”，入队后校验丢弃、去重丢弃、落库失败
   的条都不计 stored。生产上接口只做校验与入队、worker 落库，
@@ -26,8 +26,12 @@
   拿最终 stored / duplicates / rejected（与死信条数），最终计数
   以回执为准。样品用内存回执表实现同一机制：submit_async 入队
   后回执为 processing 且三项计数为 None，flush_batch 模拟 worker
-  完成后回执为 done 且三项计数为最终值；submit 是“入队 + 同步
-  flush”，worker 当场完成，所以响应与回执直接含最终计数。
+  完成后回执为 done 且三项计数为最终值；submit 是“入队 + 指定
+  批次 flush”，worker 当场完成，所以响应与回执直接含最终计数。
+- 批次回执计数隔离（M18）：submit 只 flush 本批次（flush_batch），
+  不调全局 flush()，他批待落库事件不混入本批计数、不提前变 done；
+  空批次也进计数循环，计数 0/0/0，回执正常变 done，不永久停留
+  processing；flush_batch 同样按 batch_id 隔离。
 
 P95 小于 100ms 是生产部署指标（FastAPI + PostgreSQL + 异步队列实测），
 本样品不伪造耗时数字，只保证接口逻辑与状态码语义一致。
@@ -121,13 +125,15 @@ class EventQueue:
     def submit(self, events: list[dict], now: datetime | None = None) -> tuple[int, dict]:
         """上报一批事件；返回 (HTTP 状态码, 响应体)。
 
-        样品是“入队 + 同步 flush”：先 enqueue 再立即 flush，响应
-        里的 stored / duplicates / rejected 按 flush 实际落库结果
-        统计，不是入队数；同时签发 batch_id 并把最终计数写进批次
+        样品是“入队 + 指定批次 flush”：先 enqueue 再立即
+        flush_batch(batch_id)，响应里的 stored / duplicates /
+        rejected 只按本批实际落库结果统计，不是入队数，也不混入
+        其他待处理批次；同时签发 batch_id 并把最终计数写进批次
         回执，凭 batch_id 可查到同一份最终计数。生产形态见
         docs/PRODUCTION_DESIGN.md 第 5 节：接口只做校验与入队、
         worker 落库，立即返回 202 只含 batch_id 与已入队数，最终
-        计数凭 batch_id 查回执，不在立即返回里承诺。
+        计数凭 batch_id 查回执，不在立即返回里承诺。同步样品的
+        200 只属样品路径，生产异步接口返回 202。
         """
         now = now or datetime.now(timezone.utc)
         if not isinstance(events, list):
@@ -151,14 +157,23 @@ class EventQueue:
         batch_id = "batch-" + uuid.uuid4().hex
         self.enqueue(events, batch_id)
         self._new_receipt(batch_id, len(events))
-        status, body = self.flush(now)
-        body["batch_id"] = batch_id
-        return status, body
+        # M18：只 flush 本批次，不调全局 flush()，他批计数不混入。
+        _, receipt = self.flush_batch(batch_id, now)
+        body = {
+            "code": 0,
+            "message": "ok",
+            "stored": receipt["stored"],
+            "duplicates": receipt["duplicates"],
+            "rejected": receipt["rejected"],
+            "batch_id": batch_id,
+        }
+        return 200, body
 
     def flush_batch(self, batch_id: str, now: datetime) -> tuple[int, dict]:
         """模拟 worker 落库指定批次：只 flush 该 batch_id 的待落库
         事件，完成后把最终计数写进该批次回执并返回 (200, 回执)。
-        未知 batch_id 返回 (404, {"code": 404, "message": "BATCH_NOT_FOUND"})。"""
+        空批次也进计数循环，计数 0/0/0，回执变 done。未知 batch_id
+        返回 (404, {"code": 404, "message": "BATCH_NOT_FOUND"})。"""
         if batch_id not in self._receipts:
             return 404, {"code": 404, "message": "BATCH_NOT_FOUND"}
         return 200, self._flush(now, batch_id=batch_id)
@@ -166,12 +181,18 @@ class EventQueue:
     def flush(self, now: datetime) -> tuple[int, dict]:
         """把待落库事件逐条校验并入库；返回实际落库计数。
 
-        涉及的每个批次回执同步更新为 done 并写入最终计数。"""
+        全局 flush：涉及的每个批次回执同步更新为 done 并写入最终
+        计数。submit 不再调它（M18），只在显式要落库全部待处理
+        批次时用。"""
         body = self._flush(now)
         return 200, body
 
     def _flush(self, now: datetime, batch_id: str | None = None) -> dict:
         counts: dict[str, dict[str, int]] = {}
+        if batch_id is not None:
+            # M18 空批次：无待落库事件时也要进计数循环，否则回执
+            # 永久停留 processing；先占位 0/0/0，循环后变 done。
+            counts.setdefault(batch_id, {"stored": 0, "duplicates": 0, "rejected": 0})
         remaining: list[tuple[str | None, dict]] = []
         for bid, event in self._pending:
             if batch_id is not None and bid != batch_id:

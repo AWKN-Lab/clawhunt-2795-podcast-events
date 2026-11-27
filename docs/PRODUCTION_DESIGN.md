@@ -8,8 +8,9 @@ ClawHunt #2795 / S6-POD-039 样品仓的诚实边界与交付实现设计。
 
 - 去重与存储：`EventStore` 是进程内内存字典（`_records`），分区只是
   按月计数的字典（`_partitions`），不是 PostgreSQL 分区表。
-- 写入：`EventQueue.submit` 调 `flush` 同步落库，没有消息队列、
-  没有 worker、没有重试与死信。
+- 写入：`EventQueue.submit` 调 `flush_batch(batch_id)` 指定批次
+  落库，不调全局 `flush`，没有消息队列、没有 worker、没有重试
+  与死信。
 - 迁移：仓内没有任何 Alembic 迁移文件。
 
 以上三项是交付时要接的真实实现，不是样品已实装的功能。样品证明的
@@ -162,6 +163,18 @@ COMMIT;
   `test_async_receipt_reports_final_counts_after_worker_flush`、
   `test_async_receipt_unknown_batch_returns_none`、
   `test_sync_submit_issues_receipt_with_final_counts` 覆盖四种情形。
+- 批次回执计数隔离（M18）：worker 落库必须按 batch_id 指定批次
+  消费，不得一次扫全部待处理批次后把合计写进单个回执；多批次
+  并存时各批计数互不混入，他批回执不因本批落库提前变 done。
+  空批次也要写回执：无事件可落库时仍把回执置 done、计数 0/0/0，
+  不得永久停留 processing。样品对照：`submit` 调
+  `flush_batch(batch_id)` 不调全局 `flush()`，`_flush` 为指定
+  批次预占 0/0/0 计数槽；测试
+  `test_submit_does_not_mix_other_pending_batch_counts`、
+  `test_empty_batch_receipt_becomes_done`、
+  `test_empty_async_batch_receipt_becomes_done` 覆盖多批次隔离
+  与空批次。50 条返回 200 只属同步样品路径，生产异步接口立即
+  返回 202，最终计数凭 batch_id 查回执。
 - P95 小于 100ms 的统计口径只统计接口返回耗时（含校验与入队，
   不含 worker 落库耗时）；部署后用真实压测核对，样品不伪造耗时数字。
 - 样品对照：`EventQueue` 的 `_pending` 列表 + 同步 `flush` 只是
@@ -179,4 +192,5 @@ COMMIT;
 | 异步队列写入 | 同步 flush 模拟 | Redis Streams + worker + 死信 |
 | 响应计数口径 | flush 后按实际落库计（入队 3 条、落库 1 条） | worker 落库后按实际落库计，入队数不等于落库数 |
 | 批次回执与结果查询 | submit_async 返回 202 只含 batch_id 与 enqueued；get_batch_receipt 查最终计数 | 立即返回 202 只含 batch_id 与 enqueued；最终计数凭 batch_id 查 batch_receipts 回执 |
+| 批次回执计数隔离 | submit 只 flush 本批；空批次回执变 done、计数 0/0/0 | worker 按 batch_id 指定批次消费；空批次回执变 done |
 | 埋点字典 | `docs/EVENT_DICTIONARY.md` | 同一份字典，随接口联调确认 |

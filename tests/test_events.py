@@ -573,6 +573,65 @@ def test_sync_submit_issues_receipt_with_final_counts():
     assert receipt["stored"] == 1 and receipt["duplicates"] == 1 and receipt["rejected"] == 1
 
 
+# ---- M18：批次回执计数隔离（指定批次 flush 与空批次） ----
+
+def test_submit_does_not_mix_other_pending_batch_counts():
+    """多批次隔离反例：A 批先入队未落库，B 批 submit 只计本批，
+    不混入 A 批；A 批回执仍 processing、待落库仍在，flush_batch
+    后 A 批才变 done 且计数只属 A 批。"""
+    store = EventStore()
+    queue = EventQueue(store)
+    status, body_a = queue.submit_async([_event("evt-A1"), _event("evt-A2")], NOW)
+    assert status == 202
+    batch_a = body_a["batch_id"]
+    status, body_b = queue.submit([_event("evt-B1")], NOW)
+    assert status == 200
+    assert body_b["stored"] == 1 and body_b["duplicates"] == 0 and body_b["rejected"] == 0
+    assert store.count() == 1
+    assert queue.pending_count() == 2
+    receipt_a = queue.get_batch_receipt(batch_a)
+    assert receipt_a["status"] == "processing"
+    assert receipt_a["stored"] is None
+    receipt_b = queue.get_batch_receipt(body_b["batch_id"])
+    assert receipt_b["status"] == "done" and receipt_b["stored"] == 1
+    status, done_a = queue.flush_batch(batch_a, NOW)
+    assert status == 200
+    assert done_a["status"] == "done" and done_a["stored"] == 2
+    assert queue.pending_count() == 0
+    assert store.count() == 3
+
+
+def test_empty_batch_receipt_becomes_done():
+    """空批次反例：同步 submit([]) 返回 200、计数 0/0/0，回执
+    正常变 done，不永久停留 processing。"""
+    store = EventStore()
+    queue = EventQueue(store)
+    status, body = queue.submit([], NOW)
+    assert status == 200
+    assert body["stored"] == 0 and body["duplicates"] == 0 and body["rejected"] == 0
+    receipt = queue.get_batch_receipt(body["batch_id"])
+    assert receipt["status"] == "done"
+    assert receipt["enqueued"] == 0
+    assert receipt["stored"] == 0 and receipt["duplicates"] == 0 and receipt["rejected"] == 0
+    assert store.count() == 0
+
+
+def test_empty_async_batch_receipt_becomes_done():
+    """空批次反例（异步）：submit_async([]) 入队 0 条，回执先为
+    processing；flush_batch 后回执变 done，计数 0/0/0。"""
+    store = EventStore()
+    queue = EventQueue(store)
+    status, body = queue.submit_async([], NOW)
+    assert status == 202 and body["enqueued"] == 0
+    batch_id = body["batch_id"]
+    assert queue.get_batch_receipt(batch_id)["status"] == "processing"
+    status, done = queue.flush_batch(batch_id, NOW)
+    assert status == 200
+    assert done["status"] == "done"
+    assert done["stored"] == 0 and done["duplicates"] == 0 and done["rejected"] == 0
+    assert queue.get_batch_receipt(batch_id) == done
+
+
 # ---- M5：跨分区去重（样品内存字典全局去重；生产设计见文档） ----
 
 def test_duplicate_across_partitions_still_one_row():

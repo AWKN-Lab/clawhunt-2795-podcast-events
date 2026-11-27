@@ -27,7 +27,7 @@ Content-Type: application/json
   "source": "list", "position_sec": 90, "played_delta_sec": 120}]
 ```
 
-正常返回 200：
+正常返回 200（同步样品路径；生产异步接口立即返回 202）：
 
 ```json
 {"code": 0, "message": "ok", "stored": 1, "duplicates": 0, "rejected": 0}
@@ -44,9 +44,9 @@ Content-Type: application/json
 ## 计数口径：入队数不等于落库数
 
 响应里的 `stored` / `duplicates` / `rejected` 以实际落库为准，
-不是入队数。样品的 `submit` 是“入队 + 同步 flush”：先
-`enqueue` 再立即 `flush`，响应计数按 flush 实际落库结果统计，
-所以 `stored` 等于实际入库条数；但入队数只是“收到并放进队列的
+不是入队数。样品的 `submit` 是“入队 + 指定批次 flush”：先
+`enqueue` 再立即 `flush_batch(batch_id)`，响应计数只按本批
+flush 实际落库结果统计，所以 `stored` 等于实际入库条数；但入队数只是“收到并放进队列的
 条数”——入队后校验丢弃的条计 `rejected`、去重丢弃的条计
 `duplicates`，都不计 `stored`（测试
 `test_enqueue_count_differs_from_stored`：入队 3 条，实际落库
@@ -73,12 +73,27 @@ Content-Type: application/json
 - 样品对照：`EventQueue.submit_async` 返回 202 且不含三项计数，
   `get_batch_receipt` 查回执（落库前 processing、三项为 None），
   `flush_batch` 模拟 worker 落库并把最终计数写进回执；同步
-  `submit` 是入队 + 当场 flush，响应与回执直接含最终计数。
+  `submit` 是入队 + 当场指定批次 flush，响应与回执直接含最终计数。
   测试 `test_async_submit_returns_202_without_final_counts`、
   `test_async_receipt_reports_final_counts_after_worker_flush`、
   `test_async_receipt_unknown_batch_returns_none`、
   `test_sync_submit_issues_receipt_with_final_counts` 覆盖四种情形。
   生产接线见 `docs/PRODUCTION_DESIGN.md` 第 5 节。
+
+## 批次回执计数隔离（M18）
+
+- `submit` 只 flush 本批次（`flush_batch(batch_id)`），不调全局
+  `flush()`：他批待落库事件不混入本批计数、不提前变 done。
+  测试 `test_submit_does_not_mix_other_pending_batch_counts`：
+  A 批 2 条先入队未落库，B 批 submit 只计本批 1 条，A 批回执
+  仍 processing、待落库仍 2 条，`flush_batch(A)` 后 A 批才变
+  done 且只计 2 条。
+- 空批次也进计数循环：`submit([])` 与 `submit_async([])` 后
+  `flush_batch` 都把回执写成 done、计数 0/0/0，不永久停留
+  processing。测试 `test_empty_batch_receipt_becomes_done`、
+  `test_empty_async_batch_receipt_becomes_done` 覆盖同步与异步。
+- 50 条返回 200 只属同步样品路径；生产异步接口立即返回 202，
+  最终计数凭 `batch_id` 查回执。
 
 ## 12 种事件
 
@@ -133,11 +148,12 @@ bash setup.sh
 
 ## 证据
 
-- `evidence/pytest-20261128-round3.log`：pytest 原始日志（第三轮返工后 52 passed）。
-- `evidence/mutation-check-20261128-round3.log`：变异自证原始日志（第三轮返工后 6/6）。
-- 旧日志 `evidence/pytest-20261128-round2.log` 与
+- `evidence/pytest-20261128-round4.log`：pytest 原始日志（第四轮返工后 55 passed）。
+- `evidence/mutation-check-20261128-round4.log`：变异自证原始日志（第四轮返工后 6/6）。
+- 旧日志 `evidence/pytest-20261128-round3.log` 与
+  `evidence/mutation-check-20261128-round3.log` 保留，供对照第三轮返工后 52 passed / 6/6；`evidence/pytest-20261128-round2.log` 与
   `evidence/mutation-check-20261128-round2.log` 保留，供对照第二轮返工后 48 passed / 6/6；`evidence/pytest-20261128.log` 与
   `evidence/mutation-check-20261128.log` 保留，供对照第一轮返工后 41 passed / 5/5；`evidence/pytest-20261127.log` 与
   `evidence/mutation-check-20261127.log` 保留，供对照返工前 31 passed / 3/3。
-- MANIFEST 不含自测输出日志 `evidence/selftest-setup-sh-20261128-round2.log`：
+- MANIFEST 不含自测输出日志 `evidence/selftest-setup-sh-20261128-round4.log`：
   该文件是自测的输出文件，写入即改变自身哈希，无法列入清单自证。
