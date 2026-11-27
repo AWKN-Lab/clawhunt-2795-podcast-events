@@ -6,7 +6,9 @@ A 相：原样跑 pytest 全过。
 B 相：依次注入 6 个变异（每次只改一处，跑完立即恢复并核对 SHA256）：
   M1 关掉 event_id 去重，预期 test_duplicate_event_id_stored_once 失败；
   M2 关掉 played_delta_sec 截断，预期 test_heartbeat_delta_120_truncated_to_35 失败；
-  M3 批量上限从 50 放到 100，预期 test_batch_51_returns_422 失败；
+  M3 批量上限从 50 放到 100，预期 test_batch_51_returns_422 失败
+     （变异点在 src/events.py 的 MAX_BATCH 定义处，submit 与
+     submit_async 两处判断共用该常量，一处改动同时覆盖两条路径）；
   M4 关掉专属字段校验，预期 test_validate_all_extra_fields_required 失败；
   M5 关掉布尔守卫，预期 test_bool_played_delta_rejected 失败。
   M6 关掉 event_type 字符串守卫，预期 test_event_type_non_string_rejected
@@ -43,9 +45,9 @@ MUTANTS = [
     ),
     (
         "M3-raise-batch-limit",
-        API_TARGET,
-        "        if len(events) > MAX_BATCH:",
-        "        if len(events) > 100:  # MUTATED: batch limit raised",
+        TARGET,
+        "MAX_BATCH = 50",
+        "MAX_BATCH = 100  # MUTATED: batch limit raised",
         ["tests/test_events.py::test_batch_51_returns_422"],
     ),
     (

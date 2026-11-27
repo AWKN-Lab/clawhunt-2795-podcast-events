@@ -56,6 +56,30 @@ Content-Type: application/json
 深度是另外的监控指标，不进响应计数。交付接线见
 `docs/PRODUCTION_DESIGN.md` 第 5 节。
 
+## 批次回执与结果查询：最终落库计数怎么拿（M15）
+
+异步接口不能同时承诺“立即返回”和“未知的最终落库计数”：
+
+- 立即返回：`POST /api/mini/podcast/events` 只做批量上限校验、
+  逐条校验与入队，立即返回 202 Accepted，响应只含 `batch_id`
+  与 `enqueued`（已入队数），不含 `stored` / `duplicates` /
+  `rejected`——worker 还没落库，最终计数当时未知，不可承诺。
+- 结果查询：worker 落库完成后把最终计数写进批次回执，客户端
+  凭 `batch_id` 调 `GET /api/mini/podcast/events/batches/{batch_id}`
+  查回执，`status` 为 `done` 时 `stored` / `duplicates` /
+  `rejected`（与 `dead_letter` 死信条数）即最终计数；`status`
+  为 `processing` 时三项计数为 null，最终计数以落库完成后的
+  回执为准；未知 `batch_id` 返回 404。
+- 样品对照：`EventQueue.submit_async` 返回 202 且不含三项计数，
+  `get_batch_receipt` 查回执（落库前 processing、三项为 None），
+  `flush_batch` 模拟 worker 落库并把最终计数写进回执；同步
+  `submit` 是入队 + 当场 flush，响应与回执直接含最终计数。
+  测试 `test_async_submit_returns_202_without_final_counts`、
+  `test_async_receipt_reports_final_counts_after_worker_flush`、
+  `test_async_receipt_unknown_batch_returns_none`、
+  `test_sync_submit_issues_receipt_with_final_counts` 覆盖四种情形。
+  生产接线见 `docs/PRODUCTION_DESIGN.md` 第 5 节。
+
 ## 12 种事件
 
 | 事件 | 触发时机 |
@@ -109,9 +133,10 @@ bash setup.sh
 
 ## 证据
 
-- `evidence/pytest-20261128-round2.log`：pytest 原始日志（第二轮返工后 48 passed）。
-- `evidence/mutation-check-20261128-round2.log`：变异自证原始日志（第二轮返工后 6/6）。
-- 旧日志 `evidence/pytest-20261128.log` 与
+- `evidence/pytest-20261128-round3.log`：pytest 原始日志（第三轮返工后 52 passed）。
+- `evidence/mutation-check-20261128-round3.log`：变异自证原始日志（第三轮返工后 6/6）。
+- 旧日志 `evidence/pytest-20261128-round2.log` 与
+  `evidence/mutation-check-20261128-round2.log` 保留，供对照第二轮返工后 48 passed / 6/6；`evidence/pytest-20261128.log` 与
   `evidence/mutation-check-20261128.log` 保留，供对照第一轮返工后 41 passed / 5/5；`evidence/pytest-20261127.log` 与
   `evidence/mutation-check-20261127.log` 保留，供对照返工前 31 passed / 3/3。
 - MANIFEST 不含自测输出日志 `evidence/selftest-setup-sh-20261128-round2.log`：

@@ -502,6 +502,77 @@ def test_submit_counts_are_actual_stored_not_enqueued():
     assert store.count() == 1
 
 
+# ---- M15：批次回执与结果查询（异步接口最终落库计数） ----
+
+def test_async_submit_returns_202_without_final_counts():
+    """异步接口立即返回 202，只含 batch_id 与已入队数，不含
+    stored / duplicates / rejected——最终计数当时未知，不可承诺。"""
+    store = EventStore()
+    queue = EventQueue(store)
+    events = [_event("evt-0001"), _event("evt-0002"), _event("evt-0003")]
+    status, body = queue.submit_async(events, NOW)
+    assert status == 202
+    assert body["code"] == 202 and body["message"] == "accepted"
+    assert body["batch_id"].startswith("batch-")
+    assert body["enqueued"] == 3
+    assert "stored" not in body and "duplicates" not in body and "rejected" not in body
+    assert queue.pending_count() == 3
+    assert store.count() == 0
+
+
+def test_async_receipt_reports_final_counts_after_worker_flush():
+    """入队后查回执为 processing、三项计数为 None；worker 落库
+    （flush_batch）后回执为 done，三项计数为最终值。"""
+    store = EventStore()
+    queue = EventQueue(store)
+    good = _event("evt-0001")
+    dup = _event("evt-0001")
+    bad = _event("evt-0002", event_type="not_a_real_event")
+    status, body = queue.submit_async([good, dup, bad], NOW)
+    assert status == 202
+    batch_id = body["batch_id"]
+    receipt = queue.get_batch_receipt(batch_id)
+    assert receipt["status"] == "processing"
+    assert receipt["enqueued"] == 3
+    assert receipt["stored"] is None
+    assert receipt["duplicates"] is None and receipt["rejected"] is None
+    status, done = queue.flush_batch(batch_id, NOW)
+    assert status == 200
+    assert done["status"] == "done"
+    assert done["stored"] == 1 and done["duplicates"] == 1 and done["rejected"] == 1
+    assert done["dead_letter"] == 0
+    assert queue.get_batch_receipt(batch_id) == done
+    assert queue.pending_count() == 0
+    assert store.count() == 1
+
+
+def test_async_receipt_unknown_batch_returns_none():
+    """未知 batch_id 查回执返回 None（生产接口对应 404）；worker
+    落库未知批次返回 404 BATCH_NOT_FOUND。"""
+    store = EventStore()
+    queue = EventQueue(store)
+    assert queue.get_batch_receipt("batch-does-not-exist") is None
+    status, body = queue.flush_batch("batch-does-not-exist", NOW)
+    assert status == 404 and body["message"] == "BATCH_NOT_FOUND"
+
+
+def test_sync_submit_issues_receipt_with_final_counts():
+    """同步 submit 是入队 + 当场 flush，响应直接含最终计数，同时
+    签发 batch_id，凭它查到的回执与响应计数一致。"""
+    store = EventStore()
+    queue = EventQueue(store)
+    good = _event("evt-0001")
+    dup = _event("evt-0001")
+    bad = _event("evt-0002", event_type="not_a_real_event")
+    status, body = queue.submit([good, dup, bad], NOW)
+    assert status == 200
+    assert body["stored"] == 1 and body["duplicates"] == 1 and body["rejected"] == 1
+    assert body["batch_id"].startswith("batch-")
+    receipt = queue.get_batch_receipt(body["batch_id"])
+    assert receipt["status"] == "done"
+    assert receipt["stored"] == 1 and receipt["duplicates"] == 1 and receipt["rejected"] == 1
+
+
 # ---- M5：跨分区去重（样品内存字典全局去重；生产设计见文档） ----
 
 def test_duplicate_across_partitions_still_one_row():

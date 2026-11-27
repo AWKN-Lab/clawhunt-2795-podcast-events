@@ -137,6 +137,31 @@ COMMIT;
   样品响应计数同样以实际落库为准；生产接线时响应计数口径不变，
   仍按 worker 落库结果统计。队列深度是另外的监控指标（积压告
   警看它），不进响应计数。
+- 批次回执与结果查询（M15）：异步接口不能同时承诺“立即返回”
+  和“未知的最终落库计数”，两者只能二选一，机制如下：
+  1. 立即返回只承诺已入队数：接口收批后只做批量上限校验、逐条
+     校验与入队，立即返回 202 Accepted，响应只含 `batch_id`
+     （服务端生成的批次号，随批入库、随回执返回）与 `enqueued`
+     （已入队数），不含 stored / duplicates / rejected；worker
+     还没落库，最终计数当时未知，不可在立即返回里承诺。
+  2. 最终计数凭 batch_id 查回执：worker 落库完成后把最终计数
+     写进批次回执（`batch_receipts` 表：batch_id 主键，status、
+     enqueued、stored、duplicates、rejected、dead_letter、
+     created_at、completed_at），客户端调结果查询接口
+     `GET /api/mini/podcast/events/batches/{batch_id}` 拿回执；
+     status 为 processing 时 stored / duplicates / rejected
+     为 null，最终计数以 status 为 done 的回执为准；未知 batch_id
+     返回 404；回执保留期与业务数据一致。
+  3. worker 落库失败进死信的条计 dead_letter，不计 stored；死信
+     重放后回执按重放结果更新，同一 batch_id 只出一份最终回执。
+  样品对照：`EventQueue.submit_async` 返回 202 且不含三项计数，
+  `get_batch_receipt` 查内存回执（落库前 processing、三项为
+  None），`flush_batch` 模拟 worker 落库并把最终计数写进回执；
+  同步 `submit` 是入队 + 当场 flush，响应与回执直接含最终计数。
+  测试 `test_async_submit_returns_202_without_final_counts`、
+  `test_async_receipt_reports_final_counts_after_worker_flush`、
+  `test_async_receipt_unknown_batch_returns_none`、
+  `test_sync_submit_issues_receipt_with_final_counts` 覆盖四种情形。
 - P95 小于 100ms 的统计口径只统计接口返回耗时（含校验与入队，
   不含 worker 落库耗时）；部署后用真实压测核对，样品不伪造耗时数字。
 - 样品对照：`EventQueue` 的 `_pending` 列表 + 同步 `flush` 只是
@@ -153,4 +178,5 @@ COMMIT;
 | 按月分区 | 表名规则 + 月计数 | 真实 RANGE 分区表 + Alembic 迁移 |
 | 异步队列写入 | 同步 flush 模拟 | Redis Streams + worker + 死信 |
 | 响应计数口径 | flush 后按实际落库计（入队 3 条、落库 1 条） | worker 落库后按实际落库计，入队数不等于落库数 |
+| 批次回执与结果查询 | submit_async 返回 202 只含 batch_id 与 enqueued；get_batch_receipt 查最终计数 | 立即返回 202 只含 batch_id 与 enqueued；最终计数凭 batch_id 查 batch_receipts 回执 |
 | 埋点字典 | `docs/EVENT_DICTIONARY.md` | 同一份字典，随接口联调确认 |

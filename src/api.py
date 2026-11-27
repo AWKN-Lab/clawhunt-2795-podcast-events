@@ -18,6 +18,16 @@
   响应计数同样按 worker 实际落库结果统计（见
   docs/PRODUCTION_DESIGN.md 第 5 节），绝不能把入队数当 stored 报；
   队列深度是另外的监控指标，不进响应计数。
+- 批次回执（M15）：生产异步接口不能同时承诺“立即返回”和“未知
+  的最终落库计数”。立即返回只承诺已入队数：202 Accepted，响应
+  只含 batch_id 与 enqueued，不含 stored / duplicates / rejected；
+  worker 落库完成后把最终计数写进批次回执，客户端凭 batch_id
+  调结果查询接口 GET /api/mini/podcast/events/batches/{batch_id}
+  拿最终 stored / duplicates / rejected（与死信条数），最终计数
+  以回执为准。样品用内存回执表实现同一机制：submit_async 入队
+  后回执为 processing 且三项计数为 None，flush_batch 模拟 worker
+  完成后回执为 done 且三项计数为最终值；submit 是“入队 + 同步
+  flush”，worker 当场完成，所以响应与回执直接含最终计数。
 
 P95 小于 100ms 是生产部署指标（FastAPI + PostgreSQL + 异步队列实测），
 本样品不伪造耗时数字，只保证接口逻辑与状态码语义一致。
@@ -25,6 +35,7 @@ P95 小于 100ms 是生产部署指标（FastAPI + PostgreSQL + 异步队列实�
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timezone
 
 from src.events import MAX_BATCH, EventStore, validate_event
@@ -35,9 +46,10 @@ class EventQueue:
 
     def __init__(self, store: EventStore) -> None:
         self.store = store
-        self._pending: list[dict] = []
+        self._pending: list[tuple[str | None, dict]] = []
+        self._receipts: dict[str, dict] = {}
 
-    def enqueue(self, events: list[dict]) -> int:
+    def enqueue(self, events: list[dict], batch_id: str | None = None) -> int:
         """只入队、不落库，返回入队条数。
 
         入队数不等于落库数：入队后 flush 校验会丢弃非法条（计
@@ -45,21 +57,77 @@ class EventQueue:
         才计 stored；生产上 worker 落库失败进死信的条同样不计
         stored。调用方不得把这里的返回值当 stored 用。
         """
-        self._pending.extend(events)
+        for event in events:
+            self._pending.append((batch_id, event))
         return len(events)
 
     def pending_count(self) -> int:
         """当前待落库（已入队、未 flush）的条数。"""
         return len(self._pending)
 
+    def _new_receipt(self, batch_id: str, enqueued: int) -> dict:
+        receipt = {
+            "batch_id": batch_id,
+            "status": "processing",
+            "enqueued": enqueued,
+            "stored": None,
+            "duplicates": None,
+            "rejected": None,
+            "dead_letter": 0,
+        }
+        self._receipts[batch_id] = receipt
+        return receipt
+
+    def get_batch_receipt(self, batch_id: str) -> dict | None:
+        """结果查询：凭 batch_id 查批次回执；未知 batch_id 返回 None
+        （生产接口对应 404）。回执在 worker 落库完成前 status 为
+        processing 且 stored / duplicates / rejected 为 None，最终
+        计数以落库完成后的回执为准。"""
+        receipt = self._receipts.get(batch_id)
+        return dict(receipt) if receipt is not None else None
+
+    def submit_async(self, events: list[dict], now: datetime | None = None) -> tuple[int, dict]:
+        """生产异步形态：只校验与入队，立即返回 202。
+
+        响应只承诺已入队数，只含 batch_id 与 enqueued，不含
+        stored / duplicates / rejected——最终落库计数当时未知，
+        不可承诺。worker 落库完成后凭 batch_id 查回执拿最终计数。
+        51 条以上超限整批返回 422，不建回执、不入队。
+        """
+        now = now or datetime.now(timezone.utc)
+        if not isinstance(events, list):
+            return 422, {
+                "code": 422,
+                "message": "BATCH_INVALID",
+                "detail": "batch must be a list of events",
+            }
+        if len(events) > MAX_BATCH:
+            return 422, {
+                "code": 422,
+                "message": "BATCH_TOO_LARGE",
+                "detail": "batch size %d exceeds max %d" % (len(events), MAX_BATCH),
+            }
+        batch_id = "batch-" + uuid.uuid4().hex
+        enqueued = self.enqueue(events, batch_id)
+        self._new_receipt(batch_id, enqueued)
+        return 202, {
+            "code": 202,
+            "message": "accepted",
+            "batch_id": batch_id,
+            "status": "accepted",
+            "enqueued": enqueued,
+        }
+
     def submit(self, events: list[dict], now: datetime | None = None) -> tuple[int, dict]:
         """上报一批事件；返回 (HTTP 状态码, 响应体)。
 
         样品是“入队 + 同步 flush”：先 enqueue 再立即 flush，响应
         里的 stored / duplicates / rejected 按 flush 实际落库结果
-        统计，不是入队数。生产形态见 docs/PRODUCTION_DESIGN.md
-        第 5 节：接口只做校验与入队、worker 落库，响应计数口径不变，
-        仍按 worker 实际落库结果统计。
+        统计，不是入队数；同时签发 batch_id 并把最终计数写进批次
+        回执，凭 batch_id 可查到同一份最终计数。生产形态见
+        docs/PRODUCTION_DESIGN.md 第 5 节：接口只做校验与入队、
+        worker 落库，立即返回 202 只含 batch_id 与已入队数，最终
+        计数凭 batch_id 查回执，不在立即返回里承诺。
         """
         now = now or datetime.now(timezone.utc)
         if not isinstance(events, list):
@@ -80,33 +148,71 @@ class EventQueue:
                 "duplicates": 0,
                 "rejected": 0,
             }
-        self.enqueue(events)
-        return self.flush(now)
+        batch_id = "batch-" + uuid.uuid4().hex
+        self.enqueue(events, batch_id)
+        self._new_receipt(batch_id, len(events))
+        status, body = self.flush(now)
+        body["batch_id"] = batch_id
+        return status, body
+
+    def flush_batch(self, batch_id: str, now: datetime) -> tuple[int, dict]:
+        """模拟 worker 落库指定批次：只 flush 该 batch_id 的待落库
+        事件，完成后把最终计数写进该批次回执并返回 (200, 回执)。
+        未知 batch_id 返回 (404, {"code": 404, "message": "BATCH_NOT_FOUND"})。"""
+        if batch_id not in self._receipts:
+            return 404, {"code": 404, "message": "BATCH_NOT_FOUND"}
+        return 200, self._flush(now, batch_id=batch_id)
 
     def flush(self, now: datetime) -> tuple[int, dict]:
-        """把待落库事件逐条校验并入库；返回实际落库计数。"""
-        stored = duplicates = rejected = 0
-        for event in self._pending:
+        """把待落库事件逐条校验并入库；返回实际落库计数。
+
+        涉及的每个批次回执同步更新为 done 并写入最终计数。"""
+        body = self._flush(now)
+        return 200, body
+
+    def _flush(self, now: datetime, batch_id: str | None = None) -> dict:
+        counts: dict[str, dict[str, int]] = {}
+        remaining: list[tuple[str | None, dict]] = []
+        for bid, event in self._pending:
+            if batch_id is not None and bid != batch_id:
+                remaining.append((bid, event))
+                continue
             try:
                 ok, reason = validate_event(event, now)
             except Exception:
                 # 校验本身抛错也只丢弃该条，绝不中断整批。
                 ok, reason = False, "validation error"
+            slot = counts.setdefault(bid, {"stored": 0, "duplicates": 0, "rejected": 0})
             if not ok:
-                rejected += 1
+                slot["rejected"] += 1
                 continue
             _, status = self.store.insert(event, now)
             if status == "duplicate":
-                duplicates += 1
+                slot["duplicates"] += 1
             else:
-                stored += 1
-        self._pending = []
-        return 200, {
+                slot["stored"] += 1
+        self._pending = remaining
+        total = {"stored": 0, "duplicates": 0, "rejected": 0}
+        for bid, slot in counts.items():
+            for key in total:
+                total[key] += slot[key]
+            receipt = self._receipts.get(bid) if bid is not None else None
+            if receipt is not None:
+                receipt.update(
+                    status="done",
+                    stored=slot["stored"],
+                    duplicates=slot["duplicates"],
+                    rejected=slot["rejected"],
+                )
+        if batch_id is not None:
+            receipt = self._receipts[batch_id]
+            return dict(receipt)
+        return {
             "code": 0,
             "message": "ok",
-            "stored": stored,
-            "duplicates": duplicates,
-            "rejected": rejected,
+            "stored": total["stored"],
+            "duplicates": total["duplicates"],
+            "rejected": total["rejected"],
         }
 
 
