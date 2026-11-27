@@ -1,3 +1,92 @@
 # clawhunt-2795-podcast-events
 
-ClawHunt #2795 (S6-POD-039) sample repository.
+ClawHunt #2795 样品仓（任务编码 S6-POD-039）：会员空间平台 · 创始人播客
+收听埋点事件规范与批量上报接口。
+
+实现 `POST /api/mini/podcast/events` 的批量上报逻辑：每批最多 50 条，
+服务端按 `event_id` 去重，丢弃 `client_ts` 与服务器时间相差超过 7 天的
+事件，`played_delta_sec` 截断到 35 秒，存入按月分区的 `listening_events`
+表；写入走异步队列，接口 P95 小于 100ms（生产部署指标）。
+另交 Markdown 埋点字典 `docs/EVENT_DICTIONARY.md`，覆盖全部 12 种事件，
+每种都有触发时机、字段说明与示例 JSON，供小程序各组件对照实现。
+
+只用虚构测试数据，不含任何真实个人信息、企业信息与客户名称。
+
+## 接口与响应
+
+```http
+POST /api/mini/podcast/events
+Content-Type: application/json
+
+[{"event_id": "evt-0001", "event_type": "heartbeat", "user_id": "user-001",
+  "session_id": "sess-001", "episode_id": "ep-1001",
+  "client_ts": "2026-11-27T10:00:00Z", "page": "episode_detail",
+  "source": "list", "position_sec": 90, "played_delta_sec": 120}]
+```
+
+正常返回 200：
+
+```json
+{"code": 0, "message": "ok", "stored": 1, "duplicates": 0, "rejected": 0}
+```
+
+一批 51 条返回 422，整批不入库：
+
+```json
+{"code": 422, "message": "BATCH_TOO_LARGE",
+ "detail": "batch size 51 exceeds max 50",
+ "stored": 0, "duplicates": 0, "rejected": 0}
+```
+
+## 12 种事件
+
+| 事件 | 触发时机 |
+|---|---|
+| episode_view | 打开单集详情页时触发一次 |
+| play_start | 点击播放、音频开始播放时触发一次 |
+| heartbeat | 播放中每 30 秒一次，带 position_sec 与 played_delta_sec |
+| pause | 暂停播放时触发一次 |
+| seek | 拖动进度条时触发一次，带 from_sec 与 to_sec |
+| complete | 播放进度达到单集时长 90% 时触发一次 |
+| chapter_click | 点击章节跳转时触发一次 |
+| related_exposure | 相关推荐卡片曝光时触发一次 |
+| related_click | 点击相关推荐卡片时触发一次 |
+| intro_request_click | 点击索要介绍入口时触发一次 |
+| outbound_click | 点击外链跳转时触发一次 |
+| subscribe_click | 点击订阅按钮时触发一次 |
+
+公共字段：event_id（客户端生成的 UUID，用于去重）、user_id（登录用户）
+或 anon_id（访客在本地随机生成，不使用 openid）、session_id、episode_id、
+client_ts、page、source（list / share / subscribe / related / external）。
+
+## 清洗与分区规则
+
+- 同一 event_id 上报两次只入库一条，第二条计入 duplicates。
+- heartbeat 的 played_delta_sec 超过 35 秒时截断到 35 秒。
+- client_ts 与服务器时间相差超过 7 天的事件丢弃，计入 rejected。
+- 校验失败的单条事件丢弃，不阻塞同批其他事件。
+- 存储表按月分区，表名 `listening_events_YYYY-MM`。
+- complete 判定：播放进度达到单集时长 90%。
+
+## 一键复跑
+
+```bash
+bash setup.sh
+```
+
+输出 `SELFTEST: PASS` 即通过：1/3 pytest、2/3 变异自证、3/3 MANIFEST 核验。
+
+## 生产接线
+
+- 本样品是纯标准库内存等价实现，未接真实 FastAPI、PostgreSQL、Redis。
+- 生产接线：FastAPI 路由 `POST /api/mini/podcast/events` 调 `EventQueue.submit`；
+  队列 worker 调 `EventStore.insert` 落库到按月分区的 `listening_events` 表；
+  `event_id` 列建唯一索引，去重在数据库层再兜底一次。
+- P95 小于 100ms 靠异步队列写入保证，部署后用真实压测核对，不在本样品伪造耗时数字。
+
+## 证据
+
+- `evidence/pytest-20261127.log`：pytest 原始日志。
+- `evidence/mutation-check-20261127.log`：变异自证原始日志。
+- MANIFEST 不含自测输出日志 `evidence/selftest-setup-sh-20261127.log`：
+  该文件是自测的输出文件，写入即改变自身哈希，无法列入清单自证。
